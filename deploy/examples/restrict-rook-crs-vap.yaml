@@ -1,0 +1,58 @@
+#################################################################################################################
+# Optional hardening: restrict where Rook Ceph custom resources can be created.
+#
+# Mitigates CVE-2026-133354 (OLMv0 role aggregation privilege escalation). When OLMv0 aggregates an
+# operator's owned CRDs into the built-in "edit"/"admin" ClusterRoles, a namespace-scoped edit/admin
+# user can create ceph.rook.io CRs that the privileged operator would then reconcile. This
+# ValidatingAdmissionPolicy denies CREATE/UPDATE of ceph.rook.io resources in every namespace except
+# the storage namespaces, independent of RBAC, so a mis-scoped binding cannot be abused.
+#
+# Scope notes:
+#   - Covers the ceph.rook.io API group only. objectbucket.io (ObjectBucketClaims) is intentionally
+#     left tenant-facing and is not restricted here.
+#   - resources: ["*"] matches the main resources but not */status, so operator status reconciliation
+#     is unaffected. The Rook/OCS operators act only within the storage namespaces and are not blocked.
+#   - Edit the allowed namespace list below to match your deployment.
+#
+# Requirements: ValidatingAdmissionPolicy is GA in Kubernetes 1.30+ (OpenShift 4.17+). On Kubernetes
+# 1.29 (OpenShift 4.16) use admissionregistration.k8s.io/v1beta1 and ensure the feature is enabled.
+#
+# This complements (does not replace) ROOK_CURRENT_NAMESPACE_ONLY=true and disabling OLMv0 role
+# aggregation (OLMConfig roleAggregation.disable: true). See:
+#   https://access.redhat.com/security/cve/cve-2026-133354
+#################################################################################################################
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: restrict-rook-ceph-crs-to-storage-namespaces
+spec:
+  # Fail closed: if the policy cannot be evaluated, deny the request.
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["ceph.rook.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["*"]
+  validations:
+    # The binding below only matches disallowed namespaces, so this always denies there.
+    - expression: "false"
+      reason: Forbidden
+      message: "ceph.rook.io custom resources may only be created in openshift-storage or openshift-storage-external."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: restrict-rook-ceph-crs-to-storage-namespaces
+spec:
+  policyName: restrict-rook-ceph-crs-to-storage-namespaces
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        # kubernetes.io/metadata.name is automatically set by Kubernetes on every namespace.
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - openshift-storage
+            - openshift-storage-external
